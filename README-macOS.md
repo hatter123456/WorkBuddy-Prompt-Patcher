@@ -207,3 +207,82 @@ spctl 评估                                                        → 通过
 - **重签名后签名是 ad-hoc 的**（不再是腾讯的 Developer ID）：
   本地自用无影响，但**自动更新可能被拒绝**，需要时从官网重装即可。
 - 本工具仅供本地个人效率提升、安全研究、逆向分析与已授权技术测试使用。
+
+---
+
+## 八、排障：注入全部 EPERM / 重签 0 个二进制
+
+典型日志：
+
+```
+-> [❌ 注入失败]: workbuddy-prompt.tpl: [Errno 1] Operation not permitted: '/Applications/WorkBuddy.app/...'
+[❌ 写入失败汇总] 本次部署共有 206 处文件写入/校验失败
+==> 已重签: 0 个嵌套 bundle + 0 个 Mach-O 二进制/动态库
+[!] 外层 bundle 重签失败
+```
+
+两个**互相独立**的缺陷同时命中，只修其中一个仍然失败。
+
+### 8.1 写入层：TCC「App 管理」拒绝了终端
+
+macOS 13+ 起，进程修改**其他 .app 包内**的文件需要 `kTCCServiceSystemPolicyAppBundles`
+授权，否则一律返回 `EPERM(1)`。它**不是**普通文件权限问题——文件属主就是你自己：
+
+```bash
+ls -lO /Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/resources/templates
+# -rw-r--r--@ 1 jako staff ... （属主是自己、无 uchg）
+test -w .../workbuddy-prompt.tpl && echo writable   # 仍然返回 writable
+```
+
+判定依据是写入**调用方**（终端 App）在 TCC 里的授权状态：
+
+```bash
+sqlite3 "$HOME/Library/Application Support/com.apple.TCC/TCC.db" \
+  "select client, auth_value from access where service='kTCCServiceSystemPolicyAppBundles';"
+# com.apple.Terminal|0   ← 0=拒绝 2=允许
+```
+
+`auth_value=0` 说明之前弹窗时点过「不允许」，之后不会再弹，只会静默 EPERM。
+
+修复：
+
+```bash
+tccutil reset SystemPolicyAppBundles com.apple.Terminal   # iTerm2 用 com.googlecode.iterm2
+```
+
+然后 **系统设置 → 隐私与安全性 → App 管理 → 打开「终端」开关**，
+再 **⌘Q 完全退出终端并重开**（TCC 授权只在进程启动时加载）。
+
+> 注意作用域差异：`~/.workbuddy/plugins/cache/...` 属于用户目录，不受此限制，
+> 所以日志里常出现「R4/R6 成功、R1/R2/R3/R5 全失败」这种一半成功一半失败的现象。
+
+### 8.2 重签层：bash 3.2 的 `case` 解析缺陷
+
+原 `macos_resign.sh` 把 `case` 写在 `$( )` 命令替换内。macOS 自带的
+bash 3.2.57（GPLv3 冻结版）会把 case 模式末尾的 `)` 误判为命令替换的结束符：
+
+```bash
+/bin/bash -c 'X="$(case a in a) echo y;; esac)"; echo "[$X]"'
+# command substitution: line 1: syntax error near unexpected token `newline'
+# [ echo y;; esac)]
+```
+
+后果是 `LEAVES` 变量被清空 → 0 个 Mach-O 被签名 → 外层 bundle 重签必然失败。
+
+两个容易误判的点：
+
+- `bash -n macos_resign.sh` **静态检查是通过的**，该缺陷只在运行时暴露
+- 报错行号指向 `$( )` 起始行附近的无关内容，容易误以为脚本被改坏
+
+修法（已在本版落地）：把 `case` 移出 `$( )`，改用 `awk` 过滤 + 外层 `while` 循环。
+
+### 8.3 验证修复是否到位
+
+```bash
+bash -n macos_resign.sh                                   # 静态语法
+grep -c '^\s*case ' macos_resign.sh                       # 应为 0
+./macos_resign.sh "/Applications/WorkBuddy.app" --verbose  # 枚举 + 逐个签名
+codesign --verify --deep --strict /Applications/WorkBuddy.app && echo "签名 OK"
+```
+
+正常输出应为 `已重签: N 个嵌套 bundle + M 个 Mach-O 二进制/动态库`，且 N、M 均 > 0。
